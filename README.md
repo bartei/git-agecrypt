@@ -212,6 +212,14 @@ $ git config --add git-agecrypt.config.identityCommand 'pass show git-agecrypt/i
 
 The command runs through `sh -c` on Unix and `cmd /C` on Windows, with stdin closed and stderr attached (so an unlock prompt still reaches you). It runs once per `git-agecrypt` process: once per file with the default wiring, once per git command with `init --process`. A failing command fails the git operation with the command named in the error. The output is held in memory only for the lifetime of the process and zeroed afterwards.
 
+### `GIT_AGECRYPT_IDENTITY` — the identity in a variable
+
+`GIT_AGECRYPT_IDENTITY` holds an age identity file's text itself (never a path), for a secret manager that fills a variable for one command, such as `op run` or [Lade](https://github.com/zifeo/lade). It combines with `config add -i` identities and `identityCommand`, and nothing is stored. Every process the command starts inherits it, git's filters and hooks included. An unset or blank variable is ignored; one that holds no identity fails the git operation with the variable named in the error.
+
+```console
+$ GIT_AGECRYPT_IDENTITY="$(op read "op://Private/git-agecrypt/identity")" git checkout -- secrets
+```
+
 ### `git-agecrypt config add -r <recipient> -p <path>...` — add an encryption recipient
 
 Registers one or more **public** keys (recipients) that should be able to decrypt one or more **paths**. Both `-r` and `-p` accept multiple values; you can also repeat the command per recipient. The mapping lives in a committed `git-agecrypt.toml` at the repo root, so collaborators inherit it on clone.

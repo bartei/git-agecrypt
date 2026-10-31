@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use ::age::secrecy::SecretString;
 use anyhow::{Context as _, Result, bail};
 
 use crate::{
@@ -14,6 +15,9 @@ use crate::{
     config::{AgeIdentities, AgeIdentity, AppConfig, Container, GitConfig},
     git,
 };
+
+/// Holds an age identity file's text itself, never a path.
+pub(crate) const IDENTITY_ENV: &str = "GIT_AGECRYPT_IDENTITY";
 
 pub(crate) trait Context {
     type Repo: git::Repository;
@@ -33,6 +37,10 @@ pub(crate) trait Context {
     /// `git-agecrypt.config.identityCommand` values: commands that print an
     /// age identity file (e.g. a secret manager read), run once per process.
     fn identity_commands(&self) -> Result<Vec<String>>;
+
+    /// `GIT_AGECRYPT_IDENTITY`, unless unset or blank: identity file text a
+    /// secret manager hands to one command, nothing stored.
+    fn identity_env(&self) -> Result<Option<SecretString>>;
 
     fn config(&self) -> Result<AppConfig>;
 }
@@ -165,6 +173,15 @@ impl<R: git::Repository> Context for ContextWrapper<R> {
         Ok(self
             .repo
             .list_config(r"^git-agecrypt\.config\.identitycommand$")?)
+    }
+
+    fn identity_env(&self) -> Result<Option<SecretString>> {
+        match std::env::var(IDENTITY_ENV) {
+            Ok(text) if text.trim().is_empty() => Ok(None),
+            Ok(text) => Ok(Some(SecretString::from(text))),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(e) => Err(e).context(IDENTITY_ENV)?,
+        }
     }
 
     fn config(&self) -> Result<AppConfig> {
