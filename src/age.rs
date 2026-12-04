@@ -77,7 +77,8 @@ pub(crate) fn identities_from_text(text: &str) -> Result<Vec<Box<dyn Identity>>>
     if ids.is_empty() {
         bail!("identityCommand printed no identity");
     }
-    Ok(ids)
+    // `into_identities` hands back `Send + Sync` boxes since age 0.12.
+    Ok(ids.into_iter().map(|i| i as Box<dyn Identity>).collect())
 }
 
 /// True when `data` is an age file whose line endings were rewritten to CRLF.
@@ -126,7 +127,12 @@ pub(crate) fn encrypt(
     Ok(encrypted)
 }
 
+// age 0.13 deprecates the classic x25519 and SSH recipient types in favour of
+// post-quantum ones. Existing repositories are encrypted to them, so they stay
+// supported here.
+#[allow(deprecated)]
 fn load_public_keys(public_keys: &[impl AsRef<str>]) -> Result<Vec<Box<dyn Recipient + Send>>> {
+    check_recipient_mix(public_keys)?;
     let mut recipients: Vec<Box<dyn Recipient + Send>> = vec![];
     let mut plugin_recipients = vec![];
 
@@ -134,6 +140,12 @@ fn load_public_keys(public_keys: &[impl AsRef<str>]) -> Result<Vec<Box<dyn Recip
         if let Ok(pk) = pubk.as_ref().parse::<age::x25519::Recipient>() {
             recipients.push(Box::new(pk));
         } else if let Ok(pk) = pubk.as_ref().parse::<age::ssh::Recipient>() {
+            recipients.push(Box::new(pk));
+        } else if let Ok(pk) = pubk.as_ref().parse::<age::pq::Recipient>() {
+            // Native post-quantum recipient (`age1pq1…`, hybrid ML-KEM-768 +
+            // X25519, from `age-keygen -pq`). Must be tried before the plugin
+            // parser, which would otherwise read the `age1pq` HRP as a plugin
+            // named "pq" and spawn `age-plugin-pq`.
             recipients.push(Box::new(pk));
         } else if let Ok(recipient) = pubk.as_ref().parse::<plugin::Recipient>() {
             // `age1tag1…` / `age1tagpq1…` are *native* tagged recipients
@@ -176,6 +188,37 @@ fn load_public_keys(public_keys: &[impl AsRef<str>]) -> Result<Vec<Box<dyn Recip
     Ok(recipients)
 }
 
+/// Rejects a recipient set that mixes post-quantum (`age1pq1…`) and classic
+/// (x25519, SSH) recipients. age refuses to encrypt to such a set, since the
+/// classic recipient would void the post-quantum protection, but only fails
+/// at encryption time (during `git add`); checking here lets `config add`
+/// fail up front. Plugin recipients only declare their labels when
+/// encrypting, so they are skipped and left to age's own check.
+#[allow(deprecated)] // the classic recipient types, see `load_public_keys`
+pub(crate) fn check_recipient_mix(public_keys: &[impl AsRef<str>]) -> Result<()> {
+    let (mut pq, mut classic) = (false, false);
+    for pubk in public_keys {
+        let pubk = pubk.as_ref();
+        if pubk.parse::<age::pq::Recipient>().is_ok() {
+            pq = true;
+        } else if pubk.parse::<age::x25519::Recipient>().is_ok()
+            || pubk.parse::<age::ssh::Recipient>().is_ok()
+        {
+            classic = true;
+        }
+    }
+    if pq && classic {
+        bail!(
+            "Post-quantum recipients (`age1pq1…`) can't be combined with classic \
+             recipients (x25519 `age1…` or SSH keys) for the same file: age refuses to \
+             encrypt to both, as the classic recipient would void the post-quantum \
+             protection. Use only post-quantum recipients for this file, or drop the \
+             `age1pq1…` one."
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_public_keys(public_keys: &[impl AsRef<str>]) -> Result<()> {
     load_public_keys(public_keys)?;
     Ok(())
@@ -199,11 +242,20 @@ mod tests {
     use assert_fs::TempDir;
     use std::io::Cursor;
 
+    #[allow(deprecated)] // classic keys stay covered, see `load_public_keys`
     fn keypair() -> (::age::x25519::Identity, String, String) {
         let id = ::age::x25519::Identity::generate();
         let public = id.to_public().to_string();
         let secret = id.to_string().expose_secret().to_string();
         (id, public, secret)
+    }
+
+    /// A post-quantum keypair: (recipient, identity file text).
+    fn pq_keypair() -> (String, String) {
+        let id = ::age::pq::Identity::generate();
+        let public = id.to_public().to_string();
+        let secret = id.to_string().expose_secret().to_string();
+        (public, secret)
     }
 
     fn write_identity(dir: &TempDir, secret: &str) -> std::path::PathBuf {
@@ -225,6 +277,69 @@ mod tests {
         let mut cur = Cursor::new(ciphertext);
         let decrypted = decrypt(&[id_path], &mut cur).unwrap().unwrap();
         assert_eq!(decrypted, plaintext);
+    }
+
+    #[test]
+    fn round_trip_post_quantum() {
+        let dir = TempDir::new().unwrap();
+        let (public, secret) = pq_keypair();
+        // The layout `age-keygen -pq` writes: comments, then the key.
+        let id_path = write_identity(&dir, &format!("# created: now\n{secret}\n"));
+
+        let plaintext = b"the quick brown fox jumps over the lazy dog";
+        let ciphertext = encrypt(&[public], &mut &plaintext[..]).unwrap();
+        // The post-quantum stanza. Where `age-plugin-pq` is not installed
+        // (CI), getting here at all means the recipient was parsed natively.
+        let header = String::from_utf8_lossy(&ciphertext);
+        assert!(
+            header.contains("-> mlkem768x25519 "),
+            "expected a mlkem768x25519 stanza in the header"
+        );
+
+        let mut cur = Cursor::new(ciphertext);
+        let decrypted = decrypt(&[id_path], &mut cur).unwrap().unwrap();
+        assert_eq!(decrypted, plaintext);
+    }
+
+    #[test]
+    fn validate_identity_accepts_post_quantum_key() {
+        let dir = TempDir::new().unwrap();
+        let (_public, secret) = pq_keypair();
+        let id_path = write_identity(&dir, &secret);
+        validate_identity(&id_path).unwrap();
+    }
+
+    #[test]
+    fn identities_from_text_reads_post_quantum_key() {
+        let (public, secret) = pq_keypair();
+        let ids = identities_from_text(&secret).unwrap();
+        let ciphertext = encrypt(&[public], &mut &b"secret"[..]).unwrap();
+        assert_eq!(decrypt_with(&ids, &ciphertext).unwrap().unwrap(), b"secret");
+    }
+
+    #[test]
+    fn rejects_post_quantum_mixed_with_classic() {
+        let (pq, _) = pq_keypair();
+        let (_id, x25519, _) = keypair();
+        let ssh =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBGy3pCSBB/SrDAPeAr4GfQKLYZw/rptHeVyZr2oTH/5";
+        validate_public_keys(&[ssh]).unwrap();
+        for classic in [x25519.as_str(), ssh] {
+            let err = validate_public_keys(&[pq.as_str(), classic])
+                .expect_err("post-quantum + classic must be rejected");
+            let msg = format!("{err:?}");
+            assert!(
+                msg.contains("can't be combined with classic"),
+                "error should explain the mix: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_several_post_quantum_recipients() {
+        let (a, _) = pq_keypair();
+        let (b, _) = pq_keypair();
+        encrypt(&[a, b], &mut &b"secret"[..]).unwrap();
     }
 
     #[test]

@@ -5,6 +5,10 @@
 //! and asserts on real filesystem / git index state. Together with the
 //! unit tests in `src/git.rs`, these cover every public command.
 
+// age 0.13 deprecates generating classic x25519 keys. Existing repositories
+// use them, so most of these tests keep doing so on purpose.
+#![allow(deprecated)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -595,6 +599,84 @@ fn deinit_without_init_is_noop() {
     // policy as `init` itself (existing-config errors are downgraded).
     let fx = Fixture::new();
     fx.run_ok(&["deinit"]);
+}
+
+// ----- post-quantum keys -----
+
+/// A post-quantum keypair laid out as `age-keygen -pq` writes it:
+/// (recipient, identity file).
+fn pq_keypair(fx: &Fixture) -> (String, PathBuf) {
+    let identity = age::pq::Identity::generate();
+    let path = fx.workdir().join("pq.key");
+    fs::write(
+        &path,
+        format!("# created: now\n{}\n", identity.to_string().expose_secret()),
+    )
+    .unwrap();
+    (identity.to_public().to_string(), path)
+}
+
+#[test]
+fn post_quantum_key_round_trips_via_git() {
+    let fx = Fixture::new();
+    fx.install_filter();
+    let (recipient, identity) = pq_keypair(&fx);
+    fx.run_ok(&["config", "add", "-i", identity.to_str().unwrap()]);
+    fx.write("secrets/secret.txt", "hello world");
+    fx.run_ok(&[
+        "config",
+        "add",
+        "-r",
+        &recipient,
+        "-p",
+        "secrets/secret.txt",
+    ]);
+
+    fx.git(&[
+        "add",
+        ".gitattributes",
+        "git-agecrypt.toml",
+        "secrets/secret.txt",
+    ]);
+    fx.git(&["commit", "-m", "initial"]);
+
+    // The post-quantum stanza; CI has no `age-plugin-pq` to fall back on.
+    let head_blob = fx.git(&["show", "HEAD:secrets/secret.txt"]);
+    assert!(
+        head_blob.contains("-> mlkem768x25519 "),
+        "blob in git has no mlkem768x25519 stanza"
+    );
+    assert!(!head_blob.contains("hello world"));
+
+    fs::remove_file(fx.workdir().join("secrets/secret.txt")).unwrap();
+    fx.git(&["checkout", "--", "secrets/secret.txt"]);
+    assert_eq!(fx.read("secrets/secret.txt"), "hello world");
+}
+
+#[test]
+fn config_add_rejects_post_quantum_with_classic_on_one_path() {
+    let fx = Fixture::new();
+    fx.add_recipient_for("secret.txt");
+    let (recipient, _) = pq_keypair(&fx);
+
+    let out = fx.run(&[
+        "config",
+        "add",
+        "-r",
+        &recipient,
+        "-p",
+        "secrets/secret.txt",
+    ]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("can't be combined with classic"),
+        "stderr should explain the mix: {stderr}"
+    );
+    // The rejected add left the path with its classic recipient only.
+    let listed = fx.run_ok(&["config", "list", "-r"]);
+    assert!(listed.contains(&fx.public_key));
+    assert!(!listed.contains("age1pq1"));
 }
 
 // ----- glob path support -----
