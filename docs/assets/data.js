@@ -14,7 +14,7 @@ window.FEATURES = [
   {
     n: "03",
     title: "Hardware keys, age plugins",
-    body: "Use age x25519, OpenSSH ed25519/RSA, or any age plugin recipient — including age-plugin-yubikey for hardware-backed identities.",
+    body: "Use age x25519, post-quantum age keys (age1pq1…), OpenSSH ed25519/RSA, or any age plugin recipient — including age-plugin-yubikey for hardware-backed identities.",
   },
   {
     n: "04",
@@ -174,6 +174,22 @@ $ git push
 
 # THEN — actually rotate the secret
 # (new API token, new DB password, etc.)`,
+  },
+  {
+    title: "Use a post-quantum key",
+    desc: "Hybrid ML-KEM-768 + X25519. Protects ciphertext copied today against a later break of elliptic curves. Every recipient of the file must be post-quantum.",
+    code: `# 1. Generate the keypair (age 1.3+); the recipient
+#    (age1pq1…) is printed
+$ age-keygen -pq -o ~/.config/age/personal-pq.key
+
+# 2. Register the identity locally
+$ git-agecrypt config add \\
+    -i ~/.config/age/personal-pq.key
+
+# 3. Register the recipient for the file
+$ git-agecrypt config add \\
+    -r age1pq1… \\
+    -p secrets/api-token`,
   },
   {
     title: "Use a YubiKey",

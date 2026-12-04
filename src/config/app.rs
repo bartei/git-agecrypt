@@ -205,6 +205,8 @@ impl AppConfig {
                 keys.push(r);
             }
         }
+        // A name's keys always travel together, so they may not be a mix.
+        age::check_recipient_mix(&keys).with_context(|| format!("Invalid keys for {name}"))?;
         let keys = match <[String; 1]>::try_from(keys) {
             Ok([one]) => Keys::One(one),
             Err(many) => Keys::Many(many),
@@ -251,6 +253,14 @@ impl AppConfig {
                 invalid_paths.join(", ")
             )
             .into());
+        }
+        // Recipients accumulate per path across calls, so check the merged
+        // set, before touching the config, not just this call's additions.
+        for path in &paths {
+            let mut merged = self.config.get(path).cloned().unwrap_or_default();
+            merged.extend(recipients.iter().cloned());
+            age::check_recipient_mix(&self.resolve(&merged)?)
+                .with_context(|| format!("Invalid recipients for {}", path.display()))?;
         }
         for path in paths {
             let entry = self.config.entry(path).or_default();
@@ -419,8 +429,13 @@ mod tests {
         }
     }
 
+    #[allow(deprecated)] // classic keys stay covered, see `age::load_public_keys`
     fn pubkey() -> String {
         ::age::x25519::Identity::generate().to_public().to_string()
+    }
+
+    fn pq_pubkey() -> String {
+        ::age::pq::Identity::generate().to_public().to_string()
     }
 
     fn fixture() -> (TempDir, PathBuf) {
@@ -479,6 +494,68 @@ mod tests {
             vec![PathBuf::from("secrets/foo")],
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn add_rejects_post_quantum_mixed_with_existing_classic() {
+        let (dir, cfg) = fixture();
+        let secret = dir.path().join("secrets/foo");
+        fs::create_dir_all(secret.parent().unwrap()).unwrap();
+        fs::write(&secret, "").unwrap();
+
+        let _g = CwdGuard::enter(dir.path());
+        let mut app = AppConfig::load(&cfg, dir.path()).unwrap();
+        let pk = pubkey();
+        app.add(vec![pk.clone()], vec![PathBuf::from("secrets/foo")])
+            .unwrap();
+
+        // Each call is valid on its own; only the merged set is a mix.
+        let result = app.add(vec![pq_pubkey()], vec![PathBuf::from("secrets/foo")]);
+        assert!(
+            result.is_err(),
+            "post-quantum + classic on one path must be rejected"
+        );
+        let listed = app.list();
+        assert_eq!(listed.len(), 1, "rejected add must not modify config");
+        assert_eq!(listed[0].1, pk);
+    }
+
+    #[test]
+    fn add_named_rejects_a_post_quantum_key_under_a_classic_name() {
+        let (dir, cfg) = fixture();
+        let secret = dir.path().join("secrets/foo");
+        fs::create_dir_all(secret.parent().unwrap()).unwrap();
+        fs::write(&secret, "").unwrap();
+
+        let _g = CwdGuard::enter(dir.path());
+        let mut app = AppConfig::load(&cfg, dir.path()).unwrap();
+        let pk = pubkey();
+        app.add_named(
+            "teo".into(),
+            vec![pk.clone()],
+            vec![PathBuf::from("secrets/foo")],
+        )
+        .unwrap();
+
+        let result = app.add_named("teo".into(), vec![pq_pubkey()], vec![]);
+        assert!(result.is_err(), "a name may not mix key kinds");
+        assert_eq!(app.resolve(&["teo".to_string()]).unwrap(), vec![pk]);
+    }
+
+    #[test]
+    fn add_accepts_post_quantum_recipients_together() {
+        let (dir, cfg) = fixture();
+        let secret = dir.path().join("secrets/foo");
+        fs::create_dir_all(secret.parent().unwrap()).unwrap();
+        fs::write(&secret, "").unwrap();
+
+        let _g = CwdGuard::enter(dir.path());
+        let mut app = AppConfig::load(&cfg, dir.path()).unwrap();
+        app.add(vec![pq_pubkey()], vec![PathBuf::from("secrets/foo")])
+            .unwrap();
+        app.add(vec![pq_pubkey()], vec![PathBuf::from("secrets/foo")])
+            .unwrap();
+        assert_eq!(app.list().len(), 2);
     }
 
     #[test]

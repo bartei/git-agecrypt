@@ -12,7 +12,7 @@
 
 Transparent file-level encryption for files in a git repository, powered by [age](https://age-encryption.org). The plaintext stays in your working tree; the ciphertext is what travels through `git add`, `git push`, and ends up in the remote.
 
-`git-agecrypt` is a modern, portable replacement for [git-crypt](https://github.com/AGWA/git-crypt): same workflow, but using age instead of GPG. Recipients can be age x25519 keys, OpenSSH ed25519 / RSA keys, or any [age plugin](https://github.com/FiloSottile/awesome-age) recipient (e.g. YubiKey PIV via `age-plugin-yubikey`).
+`git-agecrypt` is a modern, portable replacement for [git-crypt](https://github.com/AGWA/git-crypt): same workflow, but using age instead of GPG. Recipients can be age x25519 keys, post-quantum age keys (`age1pq1…`), OpenSSH ed25519 / RSA keys, or any [age plugin](https://github.com/FiloSottile/awesome-age) recipient (e.g. YubiKey PIV via `age-plugin-yubikey`).
 
 ## Features
 
@@ -172,6 +172,9 @@ Tells `git-agecrypt` where to find one of *your* private keys. Stored in `.git/c
 # Native age x25519 secret key file
 $ git-agecrypt config add -i ~/.config/age/personal.key
 
+# A post-quantum age secret key file, as written by `age-keygen -pq`
+$ git-agecrypt config add -i ~/.config/age/personal-pq.key
+
 # An OpenSSH ed25519 key already used for SSH auth
 $ git-agecrypt config add -i ~/.ssh/id_ed25519
 
@@ -221,6 +224,7 @@ A `<path>` argument can be either:
 Recipients can be:
 
 - An age native public key: `age1…`
+- A post-quantum age public key: `age1pq1…` (hybrid ML-KEM-768 + X25519), from `age-keygen -pq`. No plugin needed. See [Use a post-quantum key](#use-a-post-quantum-key).
 - An OpenSSH `ssh-ed25519` or `ssh-rsa` line: typically `cat ~/.ssh/id_ed25519.pub`
 - An age plugin recipient: e.g. the `age1yubikey1…` line emitted by `age-plugin-yubikey`
 
@@ -230,6 +234,12 @@ Recipients can be:
 > `age::tag::Recipient`, which is unreleased in the upstream `age` crate;
 > git-agecrypt rejects them with a clear error until a release ships that type.
 > Tracking: [#17](https://github.com/bartei/git-agecrypt/issues/17).
+
+> **Note:** Post-quantum recipients (`age1pq1…`) can't share a file with
+> classic ones (x25519 `age1…` or SSH keys): age refuses to encrypt to both, as
+> the classic recipient would void the post-quantum protection. `config add`
+> rejects such a mix up front. SSH keys have no post-quantum form, so a
+> post-quantum path needs an age key for every reader.
 
 ```console
 # Encrypt one file to one recipient
@@ -415,6 +425,21 @@ $ git push
 ```
 
 > **Important:** `git-agecrypt` controls the *current* state of the repository, not its history. If Bob ever cloned the repo, he still holds copies of the encrypted blobs as they were at clone time, and his identity can still decrypt them. After revoking, **rotate the underlying secrets** (e.g. issue a new API token, change the DB password) — that is the actual revocation.
+
+### Use a post-quantum key
+
+Ciphertext pushed today can be copied and kept. A post-quantum key protects it against someone who later breaks elliptic curves. Making the key needs `age-keygen` from age 1.3 or newer; `git-agecrypt` itself needs nothing else.
+
+```console
+# Generate a hybrid ML-KEM-768 + X25519 keypair; the recipient (age1pq1…) is printed.
+$ age-keygen -pq -o ~/.config/age/personal-pq.key
+
+# Register the identity locally, and the recipient for the file.
+$ git-agecrypt config add -i ~/.config/age/personal-pq.key
+$ git-agecrypt config add -r age1pq1… -p secrets/api-token
+```
+
+Every recipient of a file must be post-quantum; see the note under `config add -r` above. To move an existing path over, replace its classic recipients (`config remove -r`, then `config add -r`), run `git-agecrypt rekey`, and commit. The old ciphertext stays in history, so rotate the secrets themselves too.
 
 ### Use a YubiKey via `age-plugin-yubikey`
 

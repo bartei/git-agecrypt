@@ -361,6 +361,7 @@ pub(crate) mod testing {
     /// The path the fixture's toml grants to its own key.
     pub(crate) const FOO: &str = "secrets/foo";
 
+    #[allow(deprecated)] // classic keys stay covered, see `age::load_public_keys`
     pub(crate) fn keypair() -> (::age::x25519::Identity, String, String) {
         let id = ::age::x25519::Identity::generate();
         let public = id.to_public().to_string();
