@@ -15,7 +15,7 @@ use anyhow::{Context as _, Result, bail};
 use crate::{
     age,
     cache::{self, CacheEntry},
-    ctx::Context,
+    ctx::{Context, IDENTITY_ENV},
     git::Error as GitError,
     git::Repository,
 };
@@ -47,9 +47,15 @@ impl<C: Context> CommandContext<C> {
 
     fn load_identities(&self) -> Result<Identities> {
         let mut ids = age::load_identities(&self.get_identities()?)?;
+        if let Some(text) = self.ctx.identity_env()? {
+            ids.extend(age::identities_from_text(text.expose_secret()).context(IDENTITY_ENV)?);
+        }
         for command in self.ctx.identity_commands()? {
             let printed = run_identity_command(&command)?;
-            ids.extend(age::identities_from_text(printed.expose_secret())?);
+            ids.extend(
+                age::identities_from_text(printed.expose_secret())
+                    .with_context(|| format!("identityCommand {command:?} output"))?,
+            );
         }
         Ok(ids)
     }
@@ -316,6 +322,7 @@ pub(crate) mod testing {
         pub cache: RefCell<HashMap<PathBuf, CacheEntry>>,
         pub identities: Vec<String>,
         pub identity_commands: Vec<String>,
+        pub identity_env: Option<String>,
         pub config_path: PathBuf,
     }
 
@@ -351,6 +358,11 @@ pub(crate) mod testing {
 
         fn identity_commands(&self) -> Result<Vec<String>> {
             Ok(self.identity_commands.clone())
+        }
+
+        // Never the real environment: a developer's own key must not reach a test.
+        fn identity_env(&self) -> Result<Option<SecretString>> {
+            Ok(self.identity_env.clone().map(SecretString::from))
         }
 
         fn config(&self) -> Result<AppConfig> {
@@ -413,6 +425,7 @@ pub(crate) mod testing {
                 cache: RefCell::new(HashMap::new()),
                 identities: vec![identity_path.to_string_lossy().into_owned()],
                 identity_commands: vec![],
+                identity_env: None,
                 config_path,
             };
             Self {
@@ -683,6 +696,24 @@ mod tests {
         let ct = age::encrypt(std::slice::from_ref(&fx.public_key), &mut &b"secret"[..]).unwrap();
         let err = fx.cmd.smudge_bytes(Path::new(FOO), ct).unwrap_err();
         assert!(format!("{err:#}").contains("identityCommand"), "{err:#}");
+    }
+
+    #[test]
+    fn identity_env_supplies_the_identities() {
+        let mut fx = Fixture::new();
+        fx.cmd.ctx.identities = vec![];
+        fx.cmd.ctx.identity_env = Some(std::fs::read_to_string(&fx.identity_path).unwrap());
+        let ct = age::encrypt(std::slice::from_ref(&fx.public_key), &mut &b"secret"[..]).unwrap();
+        assert_eq!(fx.cmd.smudge_bytes(Path::new(FOO), ct).unwrap(), b"secret");
+    }
+
+    #[test]
+    fn identity_env_that_is_no_identity_names_the_variable() {
+        let mut fx = Fixture::new();
+        fx.cmd.ctx.identity_env = Some("not-a-key".to_owned());
+        let ct = age::encrypt(std::slice::from_ref(&fx.public_key), &mut &b"secret"[..]).unwrap();
+        let err = fx.cmd.smudge_bytes(Path::new(FOO), ct).unwrap_err();
+        assert!(format!("{err:#}").contains(IDENTITY_ENV), "{err:#}");
     }
 
     #[test]

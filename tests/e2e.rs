@@ -1312,6 +1312,25 @@ fn identity_command_supplies_the_key_without_an_identity_file() {
 }
 
 #[test]
+fn identity_env_supplies_the_key_without_an_identity_file() {
+    let fx = Fixture::new();
+    fx.install_filter();
+    fx.add_identity();
+    commit_secret(&fx, "secret.txt", "from the variable");
+    fx.git(&["config", "--unset-all", "git-agecrypt.config.identity"]);
+    fs::remove_file(fx.workdir().join("secrets/secret.txt")).unwrap();
+    cmd("git", ["checkout", "--", "secrets/secret.txt"])
+        .dir(fx.workdir())
+        .env(
+            "GIT_AGECRYPT_IDENTITY",
+            fs::read_to_string(&fx.identity_path).unwrap(),
+        )
+        .run()
+        .unwrap();
+    assert_eq!(fx.read("secrets/secret.txt"), "from the variable");
+}
+
+#[test]
 fn identity_command_runs_once_per_git_command_with_the_process_filter() {
     let fx = Fixture::new();
     fx.install_filter();
